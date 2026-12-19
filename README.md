@@ -4,6 +4,8 @@ A software prototype and architecture study of **speculative decoding** for larg
 
 This project studies speculative decoding as more than a text-generation optimization. It treats the problem as a **pipeline, control, and memory-system design problem**: draft generation, target verification, token commit, rollback, backpressure, and KV-cache management are modeled as interacting stages of a multi-token inference pipeline.
 
+**Now with NVIDIA GPU support:** a CUDA/PyTorch decoding path with a real KV cache, cache rollback on rejection, CUDA-synchronized benchmarking, and a fair cache-enabled baseline. Jump to [GPU Acceleration and KV Cache (CUDA)](#gpu-acceleration-and-kv-cache-cuda).
+
 ---
 
 ## Reproduction Note
@@ -86,7 +88,9 @@ This project includes:
 - a **baseline greedy decoder** for reference,
 - a **speculative decoder** with configurable speculation depth `k`,
 - **rollback-safe state handling**,
-- **KV-cache consistency modeling**,
+- **KV-cache state modeling** (analytical accounting of committed vs speculative cache),
+- a **GPU-accelerated decoder with a real KV cache** (PyTorch / CUDA, fp16) that crops the cache on rejection, plus a fair cache-enabled baseline (see [GPU Acceleration and KV Cache](#gpu-acceleration-and-kv-cache-cuda)),
+- a **GPU benchmark harness** with CUDA-synchronized timing, warmup, median-of-runs, and output-equivalence checks,
 - multiple control policies:
   - fixed,
   - adaptive,
@@ -108,6 +112,95 @@ This project includes:
 
 ---
 
+## GPU Acceleration and KV Cache (CUDA)
+
+The original CPU prototype re-ran the full sequence on every model call and modeled the KV cache analytically. This section describes the GPU-accelerated implementation that uses a **real KV cache** and runs on **NVIDIA CUDA** through PyTorch.
+
+### What runs on the GPU
+
+- Models are loaded with `torch_dtype=float16` on `cuda` (`core/models.py`), so weights and activations live in GPU memory and the forward passes run as CUDA kernels (cuBLAS GEMMs, attention, etc.) dispatched by PyTorch.
+- Token tensors are created on the model's device, so the decode loop does not copy tokens between host and device.
+- Timing is **CUDA-synchronized** (`core/utils.py`): `torch.cuda.synchronize()` runs on entry and exit of every timer, so asynchronous kernel launches are fully counted.
+- `bench_gpu.py` reports peak GPU memory (`torch.cuda.max_memory_allocated`) per configuration.
+
+This project uses PyTorch's built-in CUDA kernels. It does not (yet) include hand-written CUDA kernels; see [Roadmap](#gpu-roadmap).
+
+### Real KV cache with rollback (`core/decode_cached.py`)
+
+- Each model keeps a `DynamicCache` (`past_key_values`). Per step only the **new** tokens are fed to the model; keys and values for earlier tokens are read from the cache.
+- Per round, the draft model proposes `k` tokens. The target then scores `[pending token(s) + k drafts]` in **one forward pass** using its cached prefix.
+- The longest matching prefix is accepted, and the target's own next token is appended (a correction on rejection, or a free **bonus token** when all `k` drafts match).
+- Both caches are then **cropped back** to the committed length (`CausalLMWrapper.crop_cache`), which is the rollback step. A "pending token" invariant (each cache covers the committed sequence except its newest tokens) keeps this to one verify pass per round.
+- The baseline (`baseline_greedy_decode_cached`) also reuses its KV cache, so speedups are measured against a **fair, cache-enabled baseline**. The no-cache baseline is still available for comparison (`--include_nocache`).
+
+### Correctness
+
+- Greedy speculative output is required to equal target-only greedy output. `tests/test_cached_decode.py` checks this token-for-token across fixed, adaptive and hybrid policies, several speculation depths, high and low draft agreement, EOS handling, and cache lengths after rollback (88 tests in total, run on tiny random models, so no downloads are needed).
+- On GPU, all 50 benchmark runs below produced output identical to the cached baseline (fp32).
+- In fp16, batched verification can round differently from one-token-at-a-time decoding, so occasional token differences are possible; the benchmark reports an `output_match` column so this is visible rather than assumed.
+
+### Benchmark results (GPU)
+
+Hardware: NVIDIA GeForce GTX 1650 Ti (Turing, 4 GB). Models: `distilgpt2 -> gpt2`, fp32. Settings: 64 new tokens, 5 prompts, 2 warmup runs and the median of 5 timed runs per configuration. Values are averaged over the 5 prompts. Speedup is relative to the cached baseline.
+
+| Method | k | Tokens/s | Speedup vs cached | Acceptance | Rollbacks / run |
+|---|---:|---:|---:|---:|---:|
+| Baseline, KV cache | - | 98.6 | 1.00 | - | - |
+| Baseline, no cache | - | 72.2 | 0.74 | - | - |
+| Speculative, fixed | 2 | 97.8 | 0.98 | 0.65 | 12.0 |
+| Speculative, fixed | 3 | 93.4 | 0.93 | 0.58 | 14.0 |
+| Speculative, fixed | 4 | 81.4 | 0.83 | 0.49 | 14.8 |
+| Speculative, fixed | 6 | 68.9 | 0.70 | 0.41 | 14.4 |
+| Speculative, hybrid | 2-6 | 85-90 | 0.87-0.93 | 0.25-0.48 | 1.0-2.6 |
+
+Raw data: `outputs/results/gpu_bench.csv`.
+
+### What the results show
+
+- **The KV cache matters:** the cached baseline is about 1.37x faster than recomputing the full sequence each step, even for a 124M-parameter model.
+- **No net speedup for this pair on this GPU.** Fixed `k=2` is break-even (0.98x on average, up to 1.11-1.13x on some prompts). Larger `k` lowers acceptance (0.65 to 0.41) and increases rollbacks, which makes it slower.
+- **Why:** speculative decoding needs the draft to be much cheaper than the target. `distilgpt2` has 6 layers and `gpt2` has 12, so one draft step costs roughly half a target step. At about 2.3 tokens per round, the expected gain is close to 1x, which matches the measurement. For models this small, decode latency is also dominated by per-layer kernel-launch overhead rather than memory bandwidth, which shrinks the benefit of verifying several tokens per pass.
+- **The earlier 3.6x figure in the results summary below came from the original CPU prototype, where the baseline had no KV cache.** It is retained as a record of that experiment, but it should not be read as a speedup over a cache-enabled baseline.
+- **Hybrid policy limitation:** once the recent-acceptance average drops below the gate threshold, the policy stops speculating and never re-probes, so it largely behaves like the baseline (about 62 of 64 steps are target-only). Adding a periodic re-probe is planned.
+- **Memory limit:** with 4 GB of VRAM, `Qwen2.5-0.5B -> Qwen2.5-1.5B` in fp16 (about 4.1 GB of weights) does not fit and fails with CUDA out-of-memory. Use a smaller pair such as `SmolLM2-135M -> SmolLM2-360M`, or a GPU with more memory.
+
+### Run on a CUDA machine
+
+```bash
+# 1. check the GPU and driver
+nvidia-smi
+
+# 2. environment (install a CUDA-enabled PyTorch build from pytorch.org if needed)
+python3 -m venv .venv && source .venv/bin/activate
+pip install -U pip
+pip install torch
+pip install -r requirements.txt
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+# 3. tests (CPU is enough)
+PYTHONPATH=. python -m pytest -q tests
+
+# 4. GPU benchmark: cached baseline vs speculative, plus the old no-cache baseline
+PYTHONPATH=. python experiments/bench_gpu.py --draft distilgpt2 --target gpt2 --dtype fp32 --include_nocache
+
+# 5. a pair that fits a 4 GB GPU in fp16
+PYTHONPATH=. python experiments/bench_gpu.py \
+  --draft HuggingFaceTB/SmolLM2-135M-Instruct --target HuggingFaceTB/SmolLM2-360M-Instruct \
+  --dtype fp16 --k 2,3,4,6 --max_new_tokens 64
+```
+
+### GPU roadmap
+
+Planned, not yet done:
+
+- Profile a decode run with **Nsight Systems** and the verify pass with **Nsight Compute**: memory-bound vs compute-bound behavior, kernel-launch overhead, and the cost of verifying `k+1` tokens vs one token.
+- A latency micro-benchmark: target forward time vs number of new tokens, and draft/target cost ratio `c`, to compare measured speedups with the analytical prediction.
+- Fix the hybrid policy with periodic re-probing of speculation.
+- Hand-written **CUDA** kernels (tiled GEMM, fused attention) benchmarked against cuBLAS and PyTorch attention.
+- Larger draft/target hierarchies and quantized targets on GPUs with more memory.
+
+---
+
 ## 3. Repository Layout
 
 The root-level project structure is:
@@ -116,6 +209,7 @@ The root-level project structure is:
 Speculative-Decoding-and-Multi-Token-Pipelines/
 ├── core/
 ├── experiments/
+│   ├── bench_gpu.py
 │   ├── compare_algorithms.py
 │   ├── compare_model_families.py
 │   ├── export_best_configs.py
@@ -143,6 +237,12 @@ Speculative-Decoding-and-Multi-Token-Pipelines/
 
 - `core/`  
   Core model wrappers, baseline decoding, speculative decoding, analysis helpers, metrics, and utilities.
+
+- `core/decode_cached.py`  
+  KV-cached baseline and speculative decoders with cache rollback (GPU path).
+
+- `experiments/bench_gpu.py`  
+  CUDA benchmark: cached baseline vs speculative decoding, with warmup, median-of-runs, output-match check and peak GPU memory.
 
 - `experiments/run_single.py`  
   Runs one experiment configuration for quick testing.
@@ -582,7 +682,7 @@ In one sentence:
 ---
 
 ## 10. Results Summary
-The table below summarizes representative committed results from the generated outputs.
+The table below summarizes representative committed results from the original CPU prototype. In that implementation the baseline re-ran the full sequence on every token (no KV cache), so these speedups are relative to a no-cache baseline. For results against a cache-enabled baseline on an NVIDIA GPU, see [GPU Acceleration and KV Cache (CUDA)](#gpu-acceleration-and-kv-cache-cuda).
 
 
 | Setup | Mode | k | Max Tokens | Acceptance Rate | Speedup | Rollbacks | Wasted Draft Tokens |
@@ -597,6 +697,8 @@ The table below summarizes representative committed results from the generated o
 
 ## 11. Limitations
 
+- The CPU grid sweep (Sections 6-10) uses the original decoder without a real KV cache; the KV-cached GPU path is benchmarked separately in `experiments/bench_gpu.py`.
+- GPU results so far are from a single 4 GB laptop GPU and small models, where speculative decoding is roughly break-even.
 - Some larger model families require more memory than a typical laptop provides.
 - Gated models may require Hugging Face authentication and accepted license terms.
 - CPU-only runs are supported but may be slower for larger sweeps.
@@ -708,7 +810,8 @@ Possible extensions include:
 - hardware-assisted rollback,
 - explicit queue and backpressure modeling,
 - real power and energy measurement,
-- broader GPU-backed benchmark sweeps,
+- broader GPU-backed benchmark sweeps (profiling with Nsight Systems / Nsight Compute, larger GPUs),
+- custom CUDA kernels for GEMM and fused attention,
 - larger prompt sets,
 - stronger draft-target model hierarchies,
 - comparison against production inference runtimes.
