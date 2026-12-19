@@ -1,0 +1,553 @@
+diff --git a/core/decode_cached.py b/core/decode_cached.py
+new file mode 100644
+index 0000000..0a350df
+--- /dev/null
++++ b/core/decode_cached.py
+@@ -0,0 +1,172 @@
++"""Greedy decoding with a REAL KV cache (past_key_values) and cache rollback.
++
++Invariant used by both decoders: every model keeps a KV cache covering a *prefix* of the
++committed token sequence. The tokens it has not processed yet ("pending", always >= 1) are
++fed on the next call, so a round costs one forward pass of only the new tokens.
++"""
++from __future__ import annotations
++
++import torch
++
++from core.metrics import DecodeMetrics, StepRecord
++from core.utils import Timer
++
++CATEGORY_POLICY = {
++    "explanatory": {"start_k": 4, "gate_threshold": 0.35},
++    "technical": {"start_k": 2, "gate_threshold": 0.60},
++    "algorithmic": {"start_k": 4, "gate_threshold": 0.45},
++    "analysis": {"start_k": 3, "gate_threshold": 0.50},
++    "open_ended": {"start_k": 2, "gate_threshold": 0.60},
++}
++
++
++def _ids(tokens: list[int], like: torch.Tensor) -> torch.Tensor:
++    return torch.tensor([tokens], device=like.device, dtype=like.dtype)
++
++
++@torch.no_grad()
++def baseline_greedy_decode_cached(model, prompt: str, max_new_tokens: int = 50,
++                                  eos_token_id: int | None = None):
++    """Fair baseline: target-only greedy decoding that reuses its KV cache."""
++    prefix = model.encode(prompt)
++    model.reset_cache()
++    metrics = DecodeMetrics(mode="baseline_cached")
++    new_tokens: list[int] = []
++
++    with Timer() as t:
++        logits = model.forward_cached(prefix)          # prefill the prompt once
++        for _ in range(max_new_tokens):
++            tok = int(torch.argmax(logits[0, -1]))
++            new_tokens.append(tok)
++            if eos_token_id is not None and tok == eos_token_id:
++                break
++            logits = model.forward_cached(_ids([tok], prefix))   # one token per step
++
++    metrics.total_time_sec = t.elapsed
++    metrics.generated_tokens = len(new_tokens)
++    out = torch.cat([prefix, _ids(new_tokens, prefix)], dim=1) if new_tokens else prefix
++    return model.decode(out), out, metrics
++
++
++@torch.no_grad()
++def speculative_greedy_decode_cached(
++    draft_model,
++    target_model,
++    prompt: str,
++    max_new_tokens: int = 50,
++    speculation_depth: int = 4,
++    eos_token_id: int | None = None,
++    adaptive: bool = False,
++    min_depth: int = 2,
++    max_depth: int = 8,
++    grow_threshold: float = 0.80,
++    shrink_threshold: float = 0.40,
++    hybrid_gated: bool = False,
++    gate_threshold: float = 0.45,
++    kv_layers: int = 12,
++    kv_hidden_dim: int = 768,
++    prompt_category: str | None = None,
++):
++    """Speculative greedy decoding with real KV caches on both models.
++
++    Per round: the draft proposes k tokens; the target scores [pending + k drafts] in ONE
++    forward pass; the longest matching prefix is accepted and the target's own token after it
++    (a correction, or a free bonus token if all k matched) is appended. Both caches are then
++    cropped back to the committed length. Greedy output is identical to the target alone.
++    """
++    prefix = target_model.encode(prompt)
++    if prompt_category in CATEGORY_POLICY:
++        speculation_depth = CATEGORY_POLICY[prompt_category]["start_k"]
++        gate_threshold = CATEGORY_POLICY[prompt_category]["gate_threshold"]
++
++    target_model.reset_cache()
++    draft_model.reset_cache()
++    tokens: list[int] = prefix[0].tolist()     # committed sequence
++    n_prompt = len(tokens)
++    generated = 0
++
++    metrics = DecodeMetrics(mode="hybrid_gated" if hybrid_gated else ("adaptive" if adaptive else "fixed"))
++    depth = speculation_depth
++    recent: list[float] = []
++    round_id = 0
++
++    with Timer() as total:
++        while generated < max_new_tokens:
++            round_id += 1
++            n = len(tokens)
++            remaining = max_new_tokens - generated
++            t_pending = _ids(tokens[target_model.cache_len:], prefix)
++            recent_avg = sum(recent[-3:]) / min(len(recent), 3) if recent else 1.0
++            k = min(depth, max(remaining - 1, 0))
++            target_only = k == 0 or (hybrid_gated and round_id > 1 and recent_avg < gate_threshold)
++
++            if target_only:
++                with Timer() as vt:
++                    logits = target_model.forward_cached(t_pending)
++                    new = [int(torch.argmax(logits[0, -1]))]
++                metrics.add_step(StepRecord(
++                    round_id=round_id, drafted_tokens=0, accepted_tokens=0, rejected=False,
++                    corrective_token_added=False, committed_length_after_round=n + 1,
++                    verify_time_sec=vt.elapsed, speculation_depth=0, mode_used="baseline_fallback",
++                    pipeline_busy_sec=vt.elapsed, backpressure_event=True))
++            else:
++                # 1) draft proposes k tokens (feeds any tokens it has not seen, then its own picks)
++                drafts: list[int] = []
++                with Timer() as dt:
++                    logits = draft_model.forward_cached(_ids(tokens[draft_model.cache_len:], prefix))
++                    for i in range(k):
++                        d = int(torch.argmax(logits[0, -1]))
++                        drafts.append(d)
++                        if i < k - 1:
++                            logits = draft_model.forward_cached(_ids([d], prefix))
++                # 2) target verifies everything in a single forward pass
++                with Timer() as vt:
++                    m = t_pending.shape[1]
++                    logits = target_model.forward_cached(torch.cat([t_pending, _ids(drafts, prefix)], dim=1))
++                    preds = torch.argmax(logits[0, m - 1:], dim=-1).tolist()   # k+1 target predictions
++                # 3) accept the longest matching prefix; preds[a] is the correction / bonus token
++                with Timer() as ct:
++                    a = 0
++                    while a < k and drafts[a] == preds[a]:
++                        a += 1
++                    new = drafts[:a] + [preds[a]]
++                # 4) roll both caches back to the committed length (excluding the newest token)
++                with Timer() as rt:
++                    target_model.crop_cache(n + a)
++                    draft_model.crop_cache(min(draft_model.cache_len, n + a))
++                rejected = a < k
++                acc = a / k
++                recent.append(acc)
++                metrics.add_step(StepRecord(
++                    round_id=round_id, drafted_tokens=k, accepted_tokens=a, rejected=rejected,
++                    corrective_token_added=rejected, committed_length_after_round=n + a + 1,
++                    draft_time_sec=dt.elapsed, verify_time_sec=vt.elapsed, commit_time_sec=ct.elapsed,
++                    rollback_penalty_sec=rt.elapsed, speculation_depth=depth, round_acceptance=acc,
++                    mode_used="speculative", speculative_tokens_peak=k,
++                    estimated_kv_overhead_units=2.0 * kv_layers * kv_hidden_dim * k,
++                    pipeline_busy_sec=dt.elapsed + vt.elapsed + ct.elapsed,
++                    pipeline_bubble_sec=rt.elapsed if rejected else 0.0,
++                    backpressure_event=vt.elapsed > dt.elapsed,
++                    stall_event=rejected or vt.elapsed > 1.2 * max(dt.elapsed, 1e-9)))
++                if adaptive:
++                    if acc >= grow_threshold and depth < max_depth:
++                        depth += 1
++                    elif acc <= shrink_threshold and depth > min_depth:
++                        depth -= 1
++
++            # commit (respect max_new_tokens and stop at EOS)
++            new = new[:remaining]
++            stop = False
++            if eos_token_id is not None and eos_token_id in new:
++                new = new[: new.index(eos_token_id) + 1]
++                stop = True
++            tokens.extend(new)
++            generated += len(new)
++            metrics.generated_tokens = generated
++            if stop:
++                break
++
++    metrics.total_time_sec = total.elapsed
++    metrics.generated_tokens = generated
++    out = _ids(tokens, prefix)
++    return target_model.decode(out), out, metrics, None
+diff --git a/core/models.py b/core/models.py
+index 25ebb5c..e32624c 100644
+--- a/core/models.py
++++ b/core/models.py
+@@ -1,8 +1,12 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
++import inspect
++
+ import torch
+-from transformers import AutoModelForCausalLM, AutoTokenizer
++from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
++
++_DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
+ 
+ 
+ @dataclass
+@@ -11,9 +15,11 @@ class ModelOutput:
+ 
+ 
+ class CausalLMWrapper:
+-    def __init__(self, model_name: str, device: str = "cpu"):
++    def __init__(self, model_name: str, device: str = "cpu", dtype: str | None = None):
++        """dtype: "fp32" | "fp16" | "bf16". Default: fp16 on cuda/mps, fp32 on cpu."""
+         self.model_name = model_name
+         self.device = device
++        self.cache = None
+ 
+         self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False)
+ 
+@@ -25,10 +31,9 @@ class CausalLMWrapper:
+ 
+         load_kwargs = {"low_cpu_mem_usage": True}
+ 
+-        if device == "mps":
+-            load_kwargs["torch_dtype"] = torch.float16
+-        elif device == "cpu":
+-            load_kwargs["torch_dtype"] = torch.float32
++        if dtype is None:
++            dtype = "fp32" if device == "cpu" else "fp16"
++        load_kwargs["torch_dtype"] = _DTYPES[dtype]
+ 
+         self.model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+ 
+@@ -37,6 +42,52 @@ class CausalLMWrapper:
+ 
+         self.model.eval()
+         self.model.to(device)
++        self._init_cache_api()
++
++    @classmethod
++    def from_model(cls, model, tokenizer, device: str = "cpu", name: str = "custom"):
++        """Wrap an already-built model (used by the tests, which use tiny random models)."""
++        self = cls.__new__(cls)
++        self.model_name = name
++        self.device = device
++        self.cache = None
++        self.tokenizer = tokenizer
++        self.model = model.eval().to(device)
++        self._init_cache_api()
++        return self
++
++    # ---- real KV cache -------------------------------------------------
++    def _init_cache_api(self) -> None:
++        # transformers renamed the forward() kwarg from `past_key_values` to `cache` in
++        # some model classes; pick whichever this model accepts.
++        params = inspect.signature(self.model.forward).parameters
++        self._cache_kwarg = "past_key_values" if "past_key_values" in params else "cache"
++
++    def reset_cache(self) -> None:
++        self.cache = DynamicCache()
++
++    @property
++    def cache_len(self) -> int:
++        return 0 if self.cache is None else int(self.cache.get_seq_length())
++
++    @torch.no_grad()
++    def forward_cached(self, new_ids: torch.Tensor) -> torch.Tensor:
++        """Run only `new_ids` through the model, appending their K/V to the cache.
++
++        Returns logits of shape (1, len(new_ids), vocab)."""
++        if self.cache is None:
++            self.reset_cache()
++        out = self.model(input_ids=new_ids, use_cache=True, **{self._cache_kwarg: self.cache})
++        return out.logits
++
++    def crop_cache(self, new_len: int) -> None:
++        """Roll the cache back to its first `new_len` positions (speculation rollback)."""
++        remove = self.cache_len - new_len
++        if remove < 0:
++            raise ValueError("cannot crop to a length longer than the cache")
++        if remove > 0:
++            # A negative argument means "remove this many tokens" in both old and new transformers.
++            self.cache.crop(-remove)
+ 
+     def encode(self, text: str) -> torch.Tensor:
+         enc = self.tokenizer(text, return_tensors="pt")
+diff --git a/core/utils.py b/core/utils.py
+index b4215a4..17438fd 100644
+--- a/core/utils.py
++++ b/core/utils.py
+@@ -10,11 +10,21 @@ def pick_device(preferred: str = "mps") -> str:
+     return "cpu"
+ 
+ 
++def sync() -> None:
++    """Wait for queued GPU work so wall-clock timings are real. No-op on CPU."""
++    if torch.cuda.is_available():
++        torch.cuda.synchronize()
++
++
+ class Timer:
++    """Wall-clock timer. Synchronizes CUDA on entry and exit so GPU work is counted."""
++
+     def __enter__(self):
++        sync()
+         self.start = time.perf_counter()
+         return self
+ 
+     def __exit__(self, exc_type, exc_val, exc_tb):
++        sync()
+         self.end = time.perf_counter()
+         self.elapsed = self.end - self.start
+diff --git a/experiments/bench_gpu.py b/experiments/bench_gpu.py
+new file mode 100644
+index 0000000..cb3f356
+--- /dev/null
++++ b/experiments/bench_gpu.py
+@@ -0,0 +1,119 @@
++"""GPU benchmark: cached baseline vs. cached speculative decoding (and optionally the old no-cache baseline).
++
++Example (4 GB GPU):
++  PYTHONPATH=. python experiments/bench_gpu.py --draft Qwen/Qwen2.5-0.5B-Instruct \
++      --target Qwen/Qwen2.5-1.5B-Instruct --dtype fp16 --k 2,3,4,6 --max_new_tokens 64
++"""
++from __future__ import annotations
++
++import argparse
++import csv
++import os
++import statistics
++
++import torch
++
++from core.baseline import baseline_greedy_decode
++from core.decode_cached import baseline_greedy_decode_cached, speculative_greedy_decode_cached
++from core.models import CausalLMWrapper
++from core.utils import pick_device, sync
++
++DEFAULT_PROMPTS = [
++    "Explain how a CPU cache works.",
++    "Write a Python function that checks whether a string is a palindrome.",
++    "The main bottleneck in autoregressive LLM decoding is",
++    "List three differences between a GPU and a CPU.",
++    "Once upon a time in a small village",
++]
++
++
++def _timed(fn, warmup: int, runs: int):
++    for _ in range(warmup):
++        fn()
++    results = [fn() for _ in range(runs)]
++    times = [r[2].total_time_sec for r in results]
++    return statistics.median(times), results[-1]
++
++
++def run_bench(draft, target, prompts, ks, modes, max_new_tokens, warmup, runs, include_nocache=False):
++    eos = target.tokenizer.eos_token_id
++    rows = []
++    for pi, prompt in enumerate(prompts):
++        def base():
++            return baseline_greedy_decode_cached(target, prompt, max_new_tokens, eos)
++        base_t, base_res = _timed(base, warmup, runs)
++        ref = base_res[1].tolist()
++        n_tok = base_res[2].generated_tokens
++        rows.append(dict(prompt_idx=pi, config="baseline_cached", k=0, median_sec=base_t,
++                         tokens=n_tok, tok_per_sec=n_tok / base_t, speedup_vs_cached=1.0,
++                         acceptance=0.0, rounds=n_tok, rollbacks=0, output_match=True, peak_mem_mb=0.0))
++        if include_nocache:
++            def nocache():
++                return baseline_greedy_decode(target, prompt, max_new_tokens, eos)
++            t_nc, _ = _timed(nocache, 0, 1)
++            rows.append(dict(prompt_idx=pi, config="baseline_NO_cache", k=0, median_sec=t_nc,
++                             tokens=n_tok, tok_per_sec=n_tok / t_nc, speedup_vs_cached=base_t / t_nc,
++                             acceptance=0.0, rounds=n_tok, rollbacks=0, output_match=True, peak_mem_mb=0.0))
++        for mode in modes:
++            for k in ks:
++                def spec():
++                    return speculative_greedy_decode_cached(
++                        draft, target, prompt, max_new_tokens, speculation_depth=k, eos_token_id=eos,
++                        adaptive=(mode == "adaptive"), hybrid_gated=(mode == "hybrid"))
++                if torch.cuda.is_available():
++                    torch.cuda.reset_peak_memory_stats()
++                t, res = _timed(spec, warmup, runs)
++                peak = torch.cuda.max_memory_allocated() / 2**20 if torch.cuda.is_available() else 0.0
++                m = res[2]
++                rows.append(dict(prompt_idx=pi, config=f"spec_{mode}", k=k, median_sec=t,
++                                 tokens=m.generated_tokens, tok_per_sec=m.generated_tokens / t,
++                                 speedup_vs_cached=base_t / t, acceptance=m.acceptance_rate,
++                                 rounds=m.rounds, rollbacks=m.rollback_count,
++                                 output_match=(res[1].tolist() == ref), peak_mem_mb=peak))
++    return rows
++
++
++def summarize(rows):
++    keys = sorted({(r["config"], r["k"]) for r in rows})
++    print(f"{'config':<18}{'k':>3}{'tok/s':>9}{'speedup':>9}{'accept':>8}{'rollbk':>8}{'match':>7}{'peakMB':>8}")
++    for cfg, k in keys:
++        rs = [r for r in rows if r["config"] == cfg and r["k"] == k]
++        f = lambda key: statistics.mean(r[key] for r in rs)
++        match = sum(r["output_match"] for r in rs) / len(rs)
++        print(f"{cfg:<18}{k:>3}{f('tok_per_sec'):>9.1f}{f('speedup_vs_cached'):>9.2f}"
++              f"{f('acceptance'):>8.2f}{f('rollbacks'):>8.1f}{match:>7.0%}{f('peak_mem_mb'):>8.0f}")
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--draft", default="distilgpt2")
++    ap.add_argument("--target", default="gpt2")
++    ap.add_argument("--device", default="cuda")
++    ap.add_argument("--dtype", default=None, choices=[None, "fp32", "fp16", "bf16"])
++    ap.add_argument("--k", default="2,3,4,6")
++    ap.add_argument("--modes", default="fixed,hybrid")
++    ap.add_argument("--max_new_tokens", type=int, default=64)
++    ap.add_argument("--warmup", type=int, default=2)
++    ap.add_argument("--runs", type=int, default=5)
++    ap.add_argument("--include_nocache", action="store_true", help="also time the old no-cache baseline (slow)")
++    ap.add_argument("--out", default="outputs/results/gpu_bench.csv")
++    args = ap.parse_args()
++
++    device = pick_device(args.device)
++    print(f"device={device} gpu={torch.cuda.get_device_name(0) if device == 'cuda' else '-'}")
++    draft = CausalLMWrapper(args.draft, device=device, dtype=args.dtype)
++    target = CausalLMWrapper(args.target, device=device, dtype=args.dtype)
++    sync()
++    rows = run_bench(draft, target, DEFAULT_PROMPTS, [int(x) for x in args.k.split(",")],
++                     args.modes.split(","), args.max_new_tokens, args.warmup, args.runs, args.include_nocache)
++    os.makedirs(os.path.dirname(args.out), exist_ok=True)
++    with open(args.out, "w", newline="") as f:
++        w = csv.DictWriter(f, fieldnames=list(rows[0]))
++        w.writeheader()
++        w.writerows(rows)
++    summarize(rows)
++    print(f"\nwrote {args.out}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_cached_decode.py b/tests/test_cached_decode.py
+new file mode 100644
+index 0000000..4ceb4bf
+--- /dev/null
++++ b/tests/test_cached_decode.py
+@@ -0,0 +1,120 @@
++"""Correctness tests for the KV-cached decoders, using tiny random GPT-2 models (no downloads)."""
++import os
++import sys
++
++import pytest
++import torch
++from transformers import GPT2Config, GPT2LMHeadModel
++
++sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
++
++from core.baseline import baseline_greedy_decode
++from core.decode_cached import baseline_greedy_decode_cached, speculative_greedy_decode_cached
++from core.models import CausalLMWrapper
++
++V = 120
++
++
++class FakeTok:
++    """Maps a prompt string to token ids so tests need no tokenizer download."""
++    eos_token_id = None
++
++    def __call__(self, text, return_tensors=None):
++        ids = [(ord(c) * 7) % V for c in text] or [1]
++        return {"input_ids": torch.tensor([ids])}
++
++    def decode(self, ids, skip_special_tokens=True):
++        return " ".join(map(str, ids.tolist()))
++
++
++def make(seed, layers=2):
++    # large init range => peaked, non-degenerate next-token distributions (tiny default-init
++    # models collapse to repeating one token, which would never exercise rollback)
++    torch.manual_seed(seed)
++    cfg = GPT2Config(n_layer=layers, n_head=2, n_embd=64, vocab_size=V, n_positions=256,
++                     bos_token_id=0, eos_token_id=0, initializer_range=0.6)
++    return GPT2LMHeadModel(cfg).float()
++
++
++def perturbed(seed, noise):
++    """A draft that mostly agrees with the target: same weights + noise (partial acceptance)."""
++    m = make(1)
++    torch.manual_seed(seed)
++    with torch.no_grad():
++        for p in m.parameters():
++            p.add_(noise * torch.randn_like(p))
++    return m
++
++
++@pytest.fixture(scope="module")
++def models():
++    tok = FakeTok()
++    target = CausalLMWrapper.from_model(make(1), tok)
++    unrelated = CausalLMWrapper.from_model(perturbed(7, 0.03), tok)   # partial acceptance -> rollbacks
++    clone = CausalLMWrapper.from_model(make(1), tok)              # identical -> full acceptance + bonus
++    return target, unrelated, clone
++
++
++PROMPTS = ["hello world", "speculative decoding", "x"]
++
++
++@pytest.mark.parametrize("prompt", PROMPTS)
++def test_cached_baseline_matches_uncached(models, prompt):
++    target, _, _ = models
++    _, ref, _ = baseline_greedy_decode(target, prompt, max_new_tokens=20)
++    _, got, _ = baseline_greedy_decode_cached(target, prompt, max_new_tokens=20)
++    assert got.tolist() == ref.tolist()
++
++
++@pytest.mark.parametrize("prompt", PROMPTS)
++@pytest.mark.parametrize("k", [1, 2, 4, 8])
++@pytest.mark.parametrize("which", ["unrelated", "clone"])
++@pytest.mark.parametrize("mode", ["fixed", "adaptive", "hybrid"])
++def test_speculative_output_equals_target_greedy(models, prompt, k, which, mode):
++    target, unrelated, clone = models
++    draft = unrelated if which == "unrelated" else clone
++    _, ref, _ = baseline_greedy_decode(target, prompt, max_new_tokens=25)
++    _, got, m, _ = speculative_greedy_decode_cached(
++        draft, target, prompt, max_new_tokens=25, speculation_depth=k,
++        adaptive=(mode == "adaptive"), hybrid_gated=(mode == "hybrid"))
++    assert got.tolist() == ref.tolist()
++    assert m.generated_tokens == 25
++
++
++def test_full_acceptance_with_identical_draft(models):
++    target, _, clone = models
++    _, _, m, _ = speculative_greedy_decode_cached(clone, target, "hello", max_new_tokens=30, speculation_depth=4)
++    assert m.acceptance_rate == 1.0 and m.rollback_count == 0
++    assert m.rounds < 30 / 4 + 2            # bonus token => ~k+1 tokens per round
++
++
++def test_rollback_happens_with_unrelated_draft(models):
++    target, unrelated, _ = models
++    _, _, m, _ = speculative_greedy_decode_cached(unrelated, target, "hello", max_new_tokens=30, speculation_depth=4)
++    assert m.rollback_count > 0
++
++
++def test_eos_stops_and_matches_baseline(models):
++    target, unrelated, _ = models
++    _, ref, _ = baseline_greedy_decode(target, "hello", max_new_tokens=60)
++    eos = int(ref[0, -20])                   # a token the greedy run is known to emit
++    _, ref_eos, _ = baseline_greedy_decode(target, "hello", max_new_tokens=60, eos_token_id=eos)
++    _, got, _, _ = speculative_greedy_decode_cached(unrelated, target, "hello", max_new_tokens=60,
++                                                    speculation_depth=4, eos_token_id=eos)
++    assert got.tolist() == ref_eos.tolist()
++
++
++def test_cache_lengths_after_rollback(models):
++    target, unrelated, _ = models
++    speculative_greedy_decode_cached(unrelated, target, "hello", max_new_tokens=15, speculation_depth=4)
++    n_total = len("hello") + 15
++    assert target.cache_len <= n_total and unrelated.cache_len <= n_total
++
++
++def test_bench_runs_end_to_end(models):
++    from experiments.bench_gpu import run_bench
++    target, unrelated, _ = models
++    target.tokenizer.eos_token_id = None
++    rows = run_bench(unrelated, target, ["hello"], [2, 4], ["fixed", "hybrid"], 12, 0, 1, include_nocache=True)
++    assert {r["config"] for r in rows} == {"baseline_cached", "baseline_NO_cache", "spec_fixed", "spec_hybrid"}
++    assert all(r["output_match"] for r in rows)

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
+
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+_DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
 @dataclass
@@ -11,9 +15,11 @@ class ModelOutput:
 
 
 class CausalLMWrapper:
-    def __init__(self, model_name: str, device: str = "cpu"):
+    def __init__(self, model_name: str, device: str = "cpu", dtype: str | None = None):
+        """dtype: "fp32" | "fp16" | "bf16". Default: fp16 on cuda/mps, fp32 on cpu."""
         self.model_name = model_name
         self.device = device
+        self.cache = None
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False)
 
@@ -25,10 +31,9 @@ class CausalLMWrapper:
 
         load_kwargs = {"low_cpu_mem_usage": True}
 
-        if device == "mps":
-            load_kwargs["torch_dtype"] = torch.float16
-        elif device == "cpu":
-            load_kwargs["torch_dtype"] = torch.float32
+        if dtype is None:
+            dtype = "fp32" if device == "cpu" else "fp16"
+        load_kwargs["torch_dtype"] = _DTYPES[dtype]
 
         self.model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
 
@@ -37,6 +42,52 @@ class CausalLMWrapper:
 
         self.model.eval()
         self.model.to(device)
+        self._init_cache_api()
+
+    @classmethod
+    def from_model(cls, model, tokenizer, device: str = "cpu", name: str = "custom"):
+        """Wrap an already-built model (used by the tests, which use tiny random models)."""
+        self = cls.__new__(cls)
+        self.model_name = name
+        self.device = device
+        self.cache = None
+        self.tokenizer = tokenizer
+        self.model = model.eval().to(device)
+        self._init_cache_api()
+        return self
+
+    # ---- real KV cache -------------------------------------------------
+    def _init_cache_api(self) -> None:
+        # transformers renamed the forward() kwarg from `past_key_values` to `cache` in
+        # some model classes; pick whichever this model accepts.
+        params = inspect.signature(self.model.forward).parameters
+        self._cache_kwarg = "past_key_values" if "past_key_values" in params else "cache"
+
+    def reset_cache(self) -> None:
+        self.cache = DynamicCache()
+
+    @property
+    def cache_len(self) -> int:
+        return 0 if self.cache is None else int(self.cache.get_seq_length())
+
+    @torch.no_grad()
+    def forward_cached(self, new_ids: torch.Tensor) -> torch.Tensor:
+        """Run only `new_ids` through the model, appending their K/V to the cache.
+
+        Returns logits of shape (1, len(new_ids), vocab)."""
+        if self.cache is None:
+            self.reset_cache()
+        out = self.model(input_ids=new_ids, use_cache=True, **{self._cache_kwarg: self.cache})
+        return out.logits
+
+    def crop_cache(self, new_len: int) -> None:
+        """Roll the cache back to its first `new_len` positions (speculation rollback)."""
+        remove = self.cache_len - new_len
+        if remove < 0:
+            raise ValueError("cannot crop to a length longer than the cache")
+        if remove > 0:
+            # A negative argument means "remove this many tokens" in both old and new transformers.
+            self.cache.crop(-remove)
 
     def encode(self, text: str) -> torch.Tensor:
         enc = self.tokenizer(text, return_tensors="pt")
